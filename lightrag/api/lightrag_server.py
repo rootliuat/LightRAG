@@ -52,7 +52,13 @@ from lightrag.api.routers.document_routes import (
 )
 from lightrag.api.routers.query_routes import create_query_routes
 from lightrag.api.routers.graph_routes import create_graph_routes
+from lightrag.api.routers.lesson_routes import create_lesson_routes
+from lightrag.api.routers.lesson_chat_history_routes import (
+    create_lesson_chat_history_routes,
+)
 from lightrag.api.routers.ollama_api import OllamaAPI
+from lightrag.api.speech_proxy_routes import create_speech_proxy_routes
+from lightrag.orchestrator.lesson_runtime_factory import build_lesson_runtime
 
 from lightrag.utils import logger, set_verbose_debug
 from lightrag.kg.shared_storage import (
@@ -346,6 +352,7 @@ def create_app(args):
 
     # Initialize document manager with workspace support for data isolation
     doc_manager = DocumentManager(args.input_dir, workspace=args.workspace)
+    lesson_runtime_bundle = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -366,6 +373,9 @@ def create_app(args):
             yield
 
         finally:
+            if lesson_runtime_bundle and lesson_runtime_bundle.close:
+                lesson_runtime_bundle.close()
+
             # Clean up database connections
             await rag.finalize_storages()
 
@@ -737,7 +747,8 @@ def create_app(args):
 
         # Step 3: Create optimized embedding function (calls underlying function directly)
         # Note: When model is None, each binding will use its own default model
-        async def optimized_embedding_function(texts, embedding_dim=None):
+        async def optimized_embedding_function(texts, embedding_dim=None, **kwargs):
+            kwargs.pop("_priority", None)
             try:
                 if binding == "lollms":
                     from lightrag.llm.lollms import lollms_embed
@@ -1060,21 +1071,22 @@ def create_app(args):
         name=args.simulated_model_name, tag=args.simulated_model_tag
     )
 
+    llm_model_func = create_llm_model_func(args.llm_binding)
+    llm_model_kwargs = create_llm_model_kwargs(args.llm_binding, args, llm_timeout)
+
     # Initialize RAG with unified configuration
     try:
         rag = LightRAG(
             working_dir=args.working_dir,
             workspace=args.workspace,
-            llm_model_func=create_llm_model_func(args.llm_binding),
+            llm_model_func=llm_model_func,
             llm_model_name=args.llm_model,
             llm_model_max_async=args.max_async,
             summary_max_tokens=args.summary_max_tokens,
             summary_context_size=args.summary_context_size,
             chunk_token_size=int(args.chunk_size),
             chunk_overlap_token_size=int(args.chunk_overlap_size),
-            llm_model_kwargs=create_llm_model_kwargs(
-                args.llm_binding, args, llm_timeout
-            ),
+            llm_model_kwargs=llm_model_kwargs,
             embedding_func=embedding_func,
             default_llm_timeout=llm_timeout,
             default_embedding_timeout=embedding_timeout,
@@ -1110,6 +1122,24 @@ def create_app(args):
     )
     app.include_router(create_query_routes(rag, api_key, args.top_k))
     app.include_router(create_graph_routes(rag, api_key))
+    try:
+        lesson_runtime_bundle = build_lesson_runtime(
+            workspace=args.workspace,
+            embedding_func=embedding_func,
+            llm_model_func=llm_model_func,
+            llm_model_kwargs=llm_model_kwargs,
+            llm_hashing_kv=rag.llm_response_cache,
+            llm_provider=args.llm_binding,
+            llm_model=args.llm_model,
+        )
+        app.include_router(
+            create_lesson_routes(lesson_runtime_bundle.runtime, api_key)
+        )
+    except FileNotFoundError as exc:
+        logger.warning(f"Lesson routes disabled: {exc}")
+
+    app.include_router(create_lesson_chat_history_routes(api_key))
+    app.include_router(create_speech_proxy_routes(api_key))
 
     # Add Ollama API routes
     ollama_api = OllamaAPI(rag, top_k=args.top_k, api_key=api_key)

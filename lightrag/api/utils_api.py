@@ -4,10 +4,13 @@ Utility functions for the LightRAG API.
 
 import os
 import argparse
+import math
 from typing import Optional, List, Tuple
 import sys
 import time
 import logging
+from collections import deque
+from hashlib import sha256
 from ascii_colors import ASCIIColors
 from lightrag.api import __api_version__ as api_version
 from lightrag import __version__ as core_version
@@ -15,7 +18,7 @@ from lightrag.constants import (
     DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE,
 )
 from lightrag.api.runtime_validation import validate_runtime_target_from_env_file
-from fastapi import HTTPException, Security, Request, Response, status
+from fastapi import HTTPException, Security, Request, Response, WebSocket, status
 from fastapi.security import APIKeyHeader, OAuth2PasswordBearer
 from starlette.status import HTTP_403_FORBIDDEN
 from .auth import auth_handler
@@ -28,6 +31,10 @@ logger = logging.getLogger("lightrag")
 # Format: {username: last_renewal_timestamp}
 _token_renewal_cache: dict[str, float] = {}
 _RENEWAL_MIN_INTERVAL = 60  # Minimum 60 seconds between renewals for same user
+
+# ========== Request Rate Limiting ==========
+# Cache format: {"<scope>:<client-identity>": deque[timestamps]}
+_request_rate_limit_cache: dict[str, deque[float]] = {}
 
 # ========== Token Renewal Path Exclusions ==========
 # Paths that should NOT trigger token auto-renewal
@@ -84,8 +91,308 @@ for path in whitelist_paths:
         else:
             whitelist_patterns.append((path, False))  # (exact_path, is_prefix_match)
 
-# Global authentication configuration
-auth_configured = bool(auth_handler.accounts)
+
+def _is_auth_configured() -> bool:
+    return bool(auth_handler.accounts)
+
+
+def _is_whitelisted_path(path: str) -> bool:
+    for pattern, is_prefix in whitelist_patterns:
+        if (is_prefix and path.startswith(pattern)) or (
+            not is_prefix and path == pattern
+        ):
+            return True
+    return False
+
+
+def _extract_bearer_token(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+
+    normalized_token = token.strip()
+    return normalized_token or None
+
+
+def _normalize_credential(value: str | None) -> str | None:
+    if value is None:
+        return None
+
+    normalized_value = value.strip()
+    return normalized_value or None
+
+
+def _extract_request_credentials(request: Request) -> tuple[str | None, str | None]:
+    return (
+        _extract_bearer_token(request.headers.get("authorization")),
+        _normalize_credential(request.headers.get("x-api-key")),
+    )
+
+
+def _extract_websocket_credentials(
+    websocket: WebSocket,
+) -> tuple[str | None, str | None]:
+    query_params = websocket.query_params
+    token = _extract_bearer_token(websocket.headers.get("authorization"))
+    if token is None:
+        token = _normalize_credential(
+            query_params.get("access_token") or query_params.get("token")
+        )
+
+    api_key_header_value = _normalize_credential(websocket.headers.get("x-api-key"))
+    if api_key_header_value is None:
+        api_key_header_value = _normalize_credential(
+            query_params.get("api_key") or query_params.get("x_api_key")
+        )
+
+    return token, api_key_header_value
+
+
+def _resolve_client_host(connection: Request | WebSocket) -> str:
+    forwarded_for = connection.headers.get("x-forwarded-for")
+    if forwarded_for:
+        forwarded_client = forwarded_for.split(",", 1)[0].strip()
+        if forwarded_client:
+            return forwarded_client
+
+    if connection.client and connection.client.host:
+        return connection.client.host
+
+    return "unknown"
+
+
+def _credential_fingerprint(value: str) -> str:
+    return sha256(value.encode("utf-8")).hexdigest()[:12]
+
+
+def _resolve_rate_limit_identity(
+    *,
+    client_host: str,
+    token: str | None,
+    api_key_header_value: str | None,
+) -> str:
+    if token:
+        try:
+            token_info = auth_handler.validate_token(token)
+            username = str(token_info.get("username") or "unknown")
+            role = str(token_info.get("role") or "unknown")
+            if role == "guest":
+                return f"guest@{client_host}"
+            return f"{role}:{username}@{client_host}"
+        except Exception:
+            return f"token:{_credential_fingerprint(token)}@{client_host}"
+
+    if api_key_header_value:
+        return f"api_key:{_credential_fingerprint(api_key_header_value)}@{client_host}"
+
+    return f"anonymous@{client_host}"
+
+
+def reset_request_rate_limit_state() -> None:
+    _request_rate_limit_cache.clear()
+
+
+def _enforce_rate_limit(
+    *,
+    rate_limit_name: str,
+    identity: str,
+    max_requests: int,
+    window_seconds: int,
+) -> None:
+    if max_requests <= 0 or window_seconds <= 0:
+        return
+
+    current_time = time.time()
+    cache_key = f"{rate_limit_name}:{identity}"
+    request_times = _request_rate_limit_cache.setdefault(cache_key, deque())
+    window_start = current_time - window_seconds
+
+    while request_times and request_times[0] <= window_start:
+        request_times.popleft()
+
+    if len(request_times) >= max_requests:
+        retry_after = max(
+            1, math.ceil(window_seconds - (current_time - request_times[0]))
+        )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    request_times.append(current_time)
+
+
+def get_rate_limit_dependency(
+    rate_limit_name: str,
+    max_requests: int,
+    window_seconds: int,
+):
+    async def rate_limit_dependency(request: Request):
+        token, api_key_header_value = _extract_request_credentials(request)
+        _enforce_rate_limit(
+            rate_limit_name=rate_limit_name,
+            identity=_resolve_rate_limit_identity(
+                client_host=_resolve_client_host(request),
+                token=token,
+                api_key_header_value=api_key_header_value,
+            ),
+            max_requests=max_requests,
+            window_seconds=window_seconds,
+        )
+
+    return rate_limit_dependency
+
+
+def enforce_websocket_rate_limit(
+    websocket: WebSocket,
+    *,
+    rate_limit_name: str,
+    max_requests: int,
+    window_seconds: int,
+) -> None:
+    token, api_key_header_value = _extract_websocket_credentials(websocket)
+    _enforce_rate_limit(
+        rate_limit_name=rate_limit_name,
+        identity=_resolve_rate_limit_identity(
+            client_host=_resolve_client_host(websocket),
+            token=token,
+            api_key_header_value=api_key_header_value,
+        ),
+        max_requests=max_requests,
+        window_seconds=window_seconds,
+    )
+
+
+def _maybe_auto_renew_token(
+    *,
+    path: str,
+    token_info: dict,
+    response: Response | None,
+) -> None:
+    if response is None or not global_args.token_auto_renew:
+        return
+
+    skip_renewal = any(
+        path == skip_path or path.startswith(skip_path + "/")
+        for skip_path in _TOKEN_RENEWAL_SKIP_PATHS
+    )
+
+    if skip_renewal:
+        logger.debug(f"Token auto-renewal skipped for path: {path}")
+        return
+
+    try:
+        from datetime import datetime
+
+        expire_time = token_info.get("exp")
+        if expire_time is None:
+            return
+
+        now = datetime.utcnow()
+        remaining_seconds = (expire_time - now).total_seconds()
+        role = token_info.get("role", "user")
+        total_hours = (
+            auth_handler.guest_expire_hours
+            if role == "guest"
+            else auth_handler.expire_hours
+        )
+        total_seconds = total_hours * 3600
+
+        if remaining_seconds >= total_seconds * global_args.token_renew_threshold:
+            return
+
+        username = token_info["username"]
+        current_time = time.time()
+        last_renewal = _token_renewal_cache.get(username, 0)
+        time_since_last_renewal = current_time - last_renewal
+
+        if time_since_last_renewal < _RENEWAL_MIN_INTERVAL:
+            logger.debug(
+                f"Token renewal skipped for {username} "
+                f"(rate limit: last renewal {time_since_last_renewal:.0f}s ago)"
+            )
+            return
+
+        new_token = auth_handler.create_token(
+            username=username,
+            role=role,
+            metadata=token_info.get("metadata", {}),
+        )
+        response.headers["X-New-Token"] = new_token
+        _token_renewal_cache[username] = current_time
+        logger.info(
+            f"Token auto-renewed for user {username} "
+            f"(role: {role}, remaining: {remaining_seconds:.0f}s)"
+        )
+    except Exception as e:
+        logger.warning(f"Token auto-renew failed: {e}")
+
+
+def validate_auth_access(
+    *,
+    path: str,
+    token: str | None,
+    api_key_header_value: str | None,
+    api_key: str | None = None,
+    response: Response | None = None,
+    honor_whitelist: bool = True,
+) -> None:
+    api_key_configured = bool(api_key)
+    auth_configured = _is_auth_configured()
+
+    if honor_whitelist and _is_whitelisted_path(path):
+        return
+
+    if token:
+        token_info = auth_handler.validate_token(token)
+        _maybe_auto_renew_token(path=path, token_info=token_info, response=response)
+
+        if not auth_configured and token_info.get("role") == "guest":
+            return
+        if auth_configured and token_info.get("role") != "guest":
+            return
+
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token. Please login again.",
+        )
+
+    if not auth_configured and not api_key_configured:
+        return
+
+    if (
+        api_key_configured
+        and api_key_header_value
+        and api_key_header_value == api_key
+    ):
+        return
+
+    if auth_configured and not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="No credentials provided. Please login.",
+        )
+
+    if api_key_header_value:
+        raise HTTPException(
+            status_code=HTTP_403_FORBIDDEN,
+            detail="Invalid API Key",
+        )
+
+    if api_key_configured and not api_key_header_value:
+        raise HTTPException(
+            status_code=HTTP_403_FORBIDDEN,
+            detail="API Key required",
+        )
+
+    raise HTTPException(
+        status_code=HTTP_403_FORBIDDEN,
+        detail="API Key required or login authentication required.",
+    )
 
 
 def get_combined_auth_dependency(api_key: Optional[str] = None):
@@ -99,12 +406,6 @@ def get_combined_auth_dependency(api_key: Optional[str] = None):
     Returns:
         Callable: A dependency function that implements the authentication logic
     """
-    # Use global whitelist_patterns and auth_configured variables
-    # whitelist_patterns and auth_configured are already initialized at module level
-
-    # Only calculate api_key_configured as it depends on the function parameter
-    api_key_configured = bool(api_key)
-
     # Create security dependencies with proper descriptions for Swagger UI
     oauth2_scheme = OAuth2PasswordBearer(
         tokenUrl="login", auto_error=False, description="OAuth2 Password Authentication"
@@ -112,7 +413,7 @@ def get_combined_auth_dependency(api_key: Optional[str] = None):
 
     # If API key is configured, create an API key header security
     api_key_header = None
-    if api_key_configured:
+    if api_key:
         api_key_header = APIKeyHeader(
             name="X-API-Key", auto_error=False, description="API Key Authentication"
         )
@@ -125,152 +426,65 @@ def get_combined_auth_dependency(api_key: Optional[str] = None):
         if api_key_header is None
         else Security(api_key_header),
     ):
-        # 1. Check if path is in whitelist
-        path = request.url.path
-        for pattern, is_prefix in whitelist_patterns:
-            if (is_prefix and path.startswith(pattern)) or (
-                not is_prefix and path == pattern
-            ):
-                return  # Whitelist path, allow access
-
-        # 2. Validate token first if provided in the request (Ensure 401 error if token is invalid)
-        if token:
-            try:
-                token_info = auth_handler.validate_token(token)
-
-                # ========== Token Auto-Renewal Logic ==========
-                from lightrag.api.config import global_args
-                from datetime import datetime
-
-                if global_args.token_auto_renew:
-                    # Check if current path should skip token renewal
-                    skip_renewal = any(
-                        path == skip_path or path.startswith(skip_path + "/")
-                        for skip_path in _TOKEN_RENEWAL_SKIP_PATHS
-                    )
-
-                    if skip_renewal:
-                        logger.debug(f"Token auto-renewal skipped for path: {path}")
-                    else:
-                        try:
-                            expire_time = token_info.get("exp")
-                            if expire_time:
-                                # Calculate remaining time ratio
-                                now = datetime.utcnow()
-                                remaining_seconds = (expire_time - now).total_seconds()
-
-                                # Get original token expiration duration
-                                role = token_info.get("role", "user")
-                                total_hours = (
-                                    auth_handler.guest_expire_hours
-                                    if role == "guest"
-                                    else auth_handler.expire_hours
-                                )
-                                total_seconds = total_hours * 3600
-
-                                # Issue new token if remaining time < threshold
-                                if (
-                                    remaining_seconds
-                                    < total_seconds * global_args.token_renew_threshold
-                                ):
-                                    # ========== Rate Limiting Check ==========
-                                    username = token_info["username"]
-                                    current_time = time.time()
-                                    last_renewal = _token_renewal_cache.get(username, 0)
-                                    time_since_last_renewal = (
-                                        current_time - last_renewal
-                                    )
-
-                                    # Only renew if enough time has passed since last renewal
-                                    if time_since_last_renewal >= _RENEWAL_MIN_INTERVAL:
-                                        new_token = auth_handler.create_token(
-                                            username=username,
-                                            role=role,
-                                            metadata=token_info.get("metadata", {}),
-                                        )
-                                        # Return new token via response header
-                                        response.headers["X-New-Token"] = new_token
-
-                                        # Update renewal cache
-                                        _token_renewal_cache[username] = current_time
-
-                                        # Optional: log renewal
-                                        logger.info(
-                                            f"Token auto-renewed for user {username} "
-                                            f"(role: {role}, remaining: {remaining_seconds:.0f}s)"
-                                        )
-                                    else:
-                                        # Log skip due to rate limit
-                                        logger.debug(
-                                            f"Token renewal skipped for {username} "
-                                            f"(rate limit: last renewal {time_since_last_renewal:.0f}s ago)"
-                                        )
-                                    # ========== End of Rate Limiting Check ==========
-                        except Exception as e:
-                            # Renewal failure should not affect normal request, just log
-                            logger.warning(f"Token auto-renew failed: {e}")
-                # ========== End of Token Auto-Renewal Logic ==========
-
-                # Accept guest token if no auth is configured
-                if not auth_configured and token_info.get("role") == "guest":
-                    return
-                # Accept non-guest token if auth is configured
-                if auth_configured and token_info.get("role") != "guest":
-                    return
-
-                # Token validation failed, immediately return 401 error
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid token. Please login again.",
-                )
-            except HTTPException as e:
-                # If already a 401 error, re-raise it
-                if e.status_code == status.HTTP_401_UNAUTHORIZED:
-                    raise
-                # For other exceptions, continue processing
-
-        # 3. Acept all request if no API protection needed
-        if not auth_configured and not api_key_configured:
-            return
-
-        # 4. Validate API key if provided and API-Key authentication is configured
-        if (
-            api_key_configured
-            and api_key_header_value
-            and api_key_header_value == api_key
-        ):
-            return  # API key validation successful
-
-        ### Authentication failed ####
-
-        # if password authentication is configured but not provided, ensure 401 error if auth_configured
-        if auth_configured and not token:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="No credentials provided. Please login.",
-            )
-
-        # if api key is provided but validation failed
-        if api_key_header_value:
-            raise HTTPException(
-                status_code=HTTP_403_FORBIDDEN,
-                detail="Invalid API Key",
-            )
-
-        # if api_key_configured but not provided
-        if api_key_configured and not api_key_header_value:
-            raise HTTPException(
-                status_code=HTTP_403_FORBIDDEN,
-                detail="API Key required",
-            )
-
-        # Otherwise: refuse access and return 403 error
-        raise HTTPException(
-            status_code=HTTP_403_FORBIDDEN,
-            detail="API Key required or login authentication required.",
+        validate_auth_access(
+            path=request.url.path,
+            token=token,
+            api_key_header_value=api_key_header_value,
+            api_key=api_key,
+            response=response,
+            honor_whitelist=True,
         )
 
     return combined_dependency
+
+
+def get_strict_auth_dependency(api_key: Optional[str] = None):
+    oauth2_scheme = OAuth2PasswordBearer(
+        tokenUrl="login", auto_error=False, description="OAuth2 Password Authentication"
+    )
+
+    api_key_header = None
+    if api_key:
+        api_key_header = APIKeyHeader(
+            name="X-API-Key", auto_error=False, description="API Key Authentication"
+        )
+
+    async def strict_dependency(
+        request: Request,
+        response: Response,
+        token: str = Security(oauth2_scheme),
+        api_key_header_value: Optional[str] = None
+        if api_key_header is None
+        else Security(api_key_header),
+    ):
+        validate_auth_access(
+            path=request.url.path,
+            token=token,
+            api_key_header_value=api_key_header_value,
+            api_key=api_key,
+            response=response,
+            honor_whitelist=False,
+        )
+
+    return strict_dependency
+
+
+def authorize_websocket(
+    websocket: WebSocket,
+    *,
+    api_key: Optional[str] = None,
+    honor_whitelist: bool = True,
+) -> None:
+    token, api_key_header_value = _extract_websocket_credentials(websocket)
+
+    validate_auth_access(
+        path=websocket.url.path,
+        token=token,
+        api_key_header_value=api_key_header_value,
+        api_key=api_key,
+        response=None,
+        honor_whitelist=honor_whitelist,
+    )
 
 
 def display_splash_screen(args: argparse.Namespace) -> None:

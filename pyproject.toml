@@ -23,9 +23,12 @@ classifiers = [
 dependencies = [
     "aiohttp",
     "configparser",
+    "edge-tts>=7.2.8",
     "google-api-core>=2.0.0,<3.0.0",
     "google-genai>=1.0.0,<2.0.0",
     "json_repair",
+    "langchain-core>=1.0.0,<2.0.0",
+    "langgraph>=1.0.0,<2.0.0",
     "nano-vectordb",
     "networkx",
     "numpy>=1.24.0,<3.0.0",
@@ -55,6 +58,8 @@ api = [
     "aiohttp",
     "configparser",
     "json_repair",
+    "langchain-core>=1.0.0,<2.0.0",
+    "langgraph>=1.0.0,<2.0.0",
     "nano-vectordb",
     "networkx",
     "numpy>=1.24.0,<3.0.0",
@@ -133,12 +138,18 @@ offline = [
     "lightrag-hku[api,offline-storage,offline-llm]",
 ]
 
+simplemem-memory = [
+    "lancedb==0.25.3",
+    "pyarrow==22.0.0",
+]
+
 test = [
     "lightrag-hku[api]",
     "pytest>=8.4.2",
     "pytest-asyncio>=1.2.0",
     "pre-commit",
     "ruff",
+    "qdrant-client>=1.11.0,<2.0.0",
 ]
 
 evaluation = [
